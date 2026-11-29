@@ -91,7 +91,7 @@ body.drag .drop{border-color:var(--pos);color:var(--pos)}
     <div class="meta" id="meta">読み込み中…</div>
   </div>
   <div class="ctrl">
-    <label class="file" for="f">FITを開く<input id="f" type="file" accept=".fit,.dat,.zip,.FIT"></label>
+    <label class="file" for="f">ファイルを開く<input id="f" type="file" accept=".fit,.dat,.zip,.db,.FIT"></label>
     <label class="inp">クランク長 <input id="crank" type="number" step="0.5" min="150" max="185" value="167.5"> mm</label>
   </div>
 </header>
@@ -133,8 +133,8 @@ body.drag .drop{border-color:var(--pos);color:var(--pos)}
   </div>
   <div class="spec">
     <h2>データについて</h2>
-    <div class="drop" id="drop">FIT／.dat／.zipをここにドロップ</div>
-    <p>Wahooのサイコン（ELEMNT）がPioneer／シマノのペダリングモニターから記録したFITを読みます。ファイルはブラウザの中だけで処理され、どこにも送信されません。最初は2026-11-24のドリル走のデータを表示しています。</p>
+    <div class="drop" id="drop">FIT／.dat／.zip／CA600の.dbをここにドロップ</div>
+    <p>Wahooのサイコン（ELEMNT）がPioneer／シマノのペダリングモニターから記録したFITと、Pioneer SGX-CA600のログ（.db）を読みます。CA600のログではクランク長をログの設定値に自動で合わせます。ファイルはブラウザの中だけで処理され、どこにも送信されません。最初は2026-11-24のドリル走のデータを表示しています。</p>
     <details>
       <summary>デコード仕様</summary>
       <p>メッセージ <code>65286</code>、1秒ごとに左右1件ずつ。field 1：0＝右、1＝左。field 2：トルク×256［N·m］。field 3：ケイデンス。field 4：ペダリング効率［%］。field 5（6バイト）＋6（11バイト）を上位ビットから読んだ136ビットのうち、0–47が法線12区間（4ビット符号＋絶対値、×9）、48–131が接線12区間（7ビット符号＋絶対値）。</p>
@@ -162,7 +162,7 @@ async function unzipFirst(buf) {
     ents.push({ method, csize, usize, off, name }); p += 46 + nl + xl + cl;
   }
   const cand = ents.filter(x => !x.name.endsWith('/') && !x.name.startsWith('__MACOSX'));
-  const pick = cand.find(x => /\.(fit|dat)$/i.test(x.name)) || cand.sort((a, b) => b.usize - a.usize)[0];
+  const pick = cand.find(x => /\.(fit|dat|db)$/i.test(x.name)) || cand.sort((a, b) => b.usize - a.usize)[0];
   if (!pick) throw new Error('ZIPにファイルがありません');
   const lo = pick.off, start = lo + 30 + dv.getUint16(lo + 26, true) + dv.getUint16(lo + 28, true);
   const data = u8.slice(start, start + pick.csize);
@@ -250,7 +250,7 @@ function buildSeries(fit, crankMm) {
     const ks = rows.map(r => r[s] && r[s].k).filter(k => k > 0).sort((a, b) => a - b);
     if (!ks.length) continue;
     const km = ks[ks.length >> 1];
-    for (const r of rows) { const x = r[s]; if (x && !x.k) { x.k = km; x.est = true; x.TF = x.T.map(y => y * km); x.NF = x.N.map(y => y * 9 * km); } }
+    for (const r of rows) { const x = r[s]; if (x && !x.k && x.T.some(v => v !== 0) && Math.abs(x.T.reduce((p, v) => p + v, 0)) > 6) { x.k = km; x.est = true; x.TF = x.T.map(y => y * km); x.NF = x.N.map(y => y * 9 * km); } }
   }
   return rows;
 }
@@ -279,6 +279,88 @@ function rangeStats(rows, a, b) {
   return st;
 }
 if (typeof module !== 'undefined') module.exports = { parseFit, buildSeries, rangeStats, decodeVec, unzipFirst };
+/* ---- Pioneer SGX-CA600 log (.db = SQLite) ---- */
+function readSqlite(buf) {
+  const u8 = new Uint8Array(buf), dv = new DataView(buf);
+  if (new TextDecoder().decode(u8.subarray(0, 15)) !== 'SQLite format 3') throw new Error('SQLiteではありません');
+  let ps = dv.getUint16(16); if (ps === 1) ps = 65536;
+  const U = ps - u8[20];
+  const vint = p => { let v = 0; for (let i = 0; i < 8; i++) { const b = u8[p + i]; v = v * 128 + (b & 127); if (!(b & 128)) return [v, i + 1]; } return [v * 256 + u8[p + 8], 9]; };
+  const payload = (p, P) => {
+    const X = U - 35;
+    if (P <= X) return u8.subarray(p, p + P);
+    const M = Math.floor((U - 12) * 32 / 255) - 23, K = M + (P - M) % (U - 4), loc = K <= X ? K : M;
+    const out = new Uint8Array(P); out.set(u8.subarray(p, p + loc)); let o = loc, pg = dv.getUint32(p + loc);
+    while (o < P && pg) { const b = (pg - 1) * ps, n = Math.min(U - 4, P - o); out.set(u8.subarray(b + 4, b + 4 + n), o); o += n; pg = dv.getUint32(b); }
+    return out;
+  };
+  const record = (b, rowid) => {
+    const d = new DataView(b.buffer, b.byteOffset, b.byteLength);
+    const rv = p => { let v = 0; for (let i = 0; i < 8; i++) { const x = b[p + i]; v = v * 128 + (x & 127); if (!(x & 128)) return [v, i + 1]; } return [v * 256 + b[p + 8], 9]; };
+    let [hs, n] = rv(0), p = n; const types = [];
+    while (p < hs) { const [t, m] = rv(p); types.push(t); p += m; }
+    const vals = []; let o = hs;
+    for (const t of types) {
+      let v = null;
+      if (t === 0) v = null;
+      else if (t === 1) { v = d.getInt8(o); o += 1; }
+      else if (t === 2) { v = d.getInt16(o); o += 2; }
+      else if (t === 3) { v = (d.getInt8(o) << 16) | (b[o + 1] << 8) | b[o + 2]; o += 3; }
+      else if (t === 4) { v = d.getInt32(o); o += 4; }
+      else if (t === 5) { v = d.getInt16(o) * 4294967296 + d.getUint32(o + 2); o += 6; }
+      else if (t === 6) { v = Number(d.getBigInt64(o)); o += 8; }
+      else if (t === 7) { v = d.getFloat64(o); o += 8; }
+      else if (t === 8) v = 0; else if (t === 9) v = 1;
+      else if (t >= 12) { const len = t % 2 ? (t - 13) / 2 : (t - 12) / 2; const s = b.slice(o, o + len); v = t % 2 ? new TextDecoder().decode(s) : s; o += len; }
+      vals.push(v);
+    }
+    return { rowid, vals };
+  };
+  const walk = (pg, out) => {
+    const base = (pg - 1) * ps, h = pg === 1 ? base + 100 : base, type = u8[h], nc = dv.getUint16(h + 3);
+    const cp = h + (type === 2 || type === 5 ? 12 : 8);
+    for (let i = 0; i < nc; i++) {
+      const c = base + dv.getUint16(cp + i * 2);
+      if (type === 13) { const [P, a] = vint(c), [rid, b2] = vint(c + a); out.push(record(payload(c + a + b2, P), rid)); }
+      else if (type === 5) walk(dv.getUint32(c), out);
+    }
+    if (type === 5) walk(dv.getUint32(h + 8), out);
+    return out;
+  };
+  const master = walk(1, []).map(r => ({ type: r.vals[0], name: r.vals[1], root: r.vals[3], sql: r.vals[4] }));
+  return name => {
+    const m = master.find(x => x.type === 'table' && x.name === name); if (!m) return [];
+    const body = m.sql.slice(m.sql.indexOf('(') + 1, m.sql.lastIndexOf(')'));
+    const cols = []; let dep = 0, cur = '';
+    for (const ch of body) { if (ch === '(') dep++; if (ch === ')') dep--; if (ch === ',' && !dep) { cols.push(cur); cur = ''; } else cur += ch; }
+    cols.push(cur);
+    const names = cols.map(s => s.trim()).filter(s => !/^(FOREIGN|PRIMARY|UNIQUE|CHECK|CONSTRAINT)\b/i.test(s)).map(s => s.split(/\s+/)[0]);
+    const ipk = cols.map(s => s.trim()).findIndex(s => /INTEGER\s+PRIMARY\s+KEY/i.test(s));
+    return walk(m.root, []).map(r => { const o = {}; names.forEach((n, i) => o[n] = i === ipk && r.vals[i] == null ? r.rowid : r.vals[i]); return o; });
+  };
+}
+function parseCA600(buf) {
+  const T = readSqlite(buf);
+  const prim = new Map(T('cycleprimarydata').map(r => [r._id, r]));
+  const hr = new Map(T('antheartrate').map(r => [r.record_id, r.heartrate]));
+  const st = T('settings')[0] || {};
+  const rec = new Map(), ped = new Map(); let same = 0, n = 0;
+  for (const r of prim.values()) { const ts = Math.round(r.gottime / 1000) - FIT_EPOCH; rec.set(ts, { pw: null, cad: null, hr: hr.get(r._id) ?? null }); }
+  const leg = (tan, rad, tq, eff, cad) => tan && rad && tq ? { tq, cad, eff, bytes: [...rad, ...tan] } : null;
+  for (const p of T('pedalingsensor')) {
+    const r = prim.get(p.record_id); if (!r) continue;
+    const ts = Math.round(r.gottime / 1000) - FIT_EPOCH, o = rec.get(ts);
+    o.pw = (p.lpower || 0) + (p.rpower || 0); o.cad = p.l_cadence || p.r_cadence || 0;
+    const L = leg(p.l_tangential, p.l_radial, p.l_torque, p.l_efficiency, p.l_cadence), R = leg(p.r_tangential, p.r_radial, p.r_torque, p.r_efficiency, p.r_cadence);
+    if (L || R) { n++; if (L && R && p.l_torque === p.r_torque && L.bytes.join() === R.bytes.join()) same++; }
+    ped.set(ts, [R, L]);
+  }
+  /* left-only meters: CA600 copies the left data into the right columns */
+  const single = n > 0 && same / n > 0.98;
+  if (single) for (const v of ped.values()) v[0] = null;
+  return { rec, ped, single, crank: st.pmscrankl ? st.pmscrankl / 10 : null };
+}
+if (typeof module !== 'undefined') Object.assign(module.exports, { readSqlite, parseCA600 });
 
 </script>
 <script>
@@ -294,12 +376,13 @@ const labels = () => { const lab = k => V()[k].empty ? '' : st.hov != null ? `${
 const r0 = v => v == null || isNaN(v) ? '–' : Math.round(v);
 
 function load(fit, name) {
-  st.fit = fit; st.name = name;
+  st.fit = fit; st.name = name; st.single = !!fit.single;
+  if (fit.crank) $('crank').value = fit.crank;
   st.rows = buildSeries(fit, +$('crank').value || 167.5);
   st.a = 0; st.b = st.rows[st.rows.length - 1].t; st.ref = null;
   const hasPed = st.rows.some(r => r.L || r.R);
   const d0 = new Date((st.rows[0].ts + FIT_EPOCH) * 1000);
-  $('meta').textContent = `${name} ・ ${d0.toLocaleString('ja-JP', { dateStyle: 'medium', timeStyle: 'short' })} ・ ${fmt(st.b)}` + (hasPed ? '' : ' ・ ペダリングデータなし');
+  $('meta').textContent = `${name} ・ ${d0.toLocaleString('ja-JP', { dateStyle: 'medium', timeStyle: 'short' })} ・ ${fmt(st.b)}` + (hasPed ? (st.single ? ' ・ 左のみの計測' : '') : ' ・ ペダリングデータなし');
   $('meta').className = hasPed ? 'meta' : 'meta err';
   update();
 }
@@ -316,8 +399,8 @@ function figs(s) {
     st.hov != null ? ['時点', fmt(st.hov), ''] : ['区間', fmt(st.b - st.a), ''],
     [st.hov != null ? 'パワー' : '平均パワー', r0(s.pw), 'W'],
     ['ケイデンス', r0(s.cad), 'rpm'],
-    ['左右バランス', s.bal == null ? '–' : `<span class="lc">${Math.round(s.bal)}</span>:<span class="rc">${Math.round(100 - s.bal)}</span>`, ''],
-    ['効率 左／右', `<span class="lc">${r0(L.eff)}</span>/<span class="rc">${r0(R.eff)}</span>`, '%'],
+    ['左右バランス', st.single ? '左のみ' : s.bal == null ? '–' : `<span class="lc">${Math.round(s.bal)}</span>:<span class="rc">${Math.round(100 - s.bal)}</span>`, ''],
+    ['効率 左／右', `<span class="lc">${L.empty ? '–' : r0(L.eff)}</span>/<span class="rc">${R.empty ? '–' : r0(R.eff)}</span>`, '%'],
     ['トルク 左／右', `<span class="lc">${L.empty ? '–' : L.tq.toFixed(1)}</span>/<span class="rc">${R.empty ? '–' : R.tq.toFixed(1)}</span>`, 'N·m']
   ];
   $('figs').innerHTML = items.map(([l, v, u]) => `<div class="fg"><span>${l}</span><b class="num">${v}<i>${u}</i></b></div>`).join('');
@@ -362,7 +445,7 @@ function polar(el, side) {
     const re = st.ref && !st.ref[side].empty && st.ref[side].eff != null ? st.ref[side].eff : null;
     if (re != null) s += `<text x="${cx}" y="${cy + fs * 0.32 + 18}" text-anchor="middle">基準 ${Math.round(re)}%</text>`;
   }
-  if (V()[side].empty) s += `<text x="${cx}" y="${cy + Rc + 30}" text-anchor="middle">データなし</text>`;
+  if (V()[side].empty) s += `<text x="${cx}" y="${cy + Rc + 30}" text-anchor="middle">${st.single && side === 'R' ? '左のみの計測' : 'データなし'}</text>`;
   el.innerHTML = s + '</svg>';
 }
 const CS = [['L', 'TF', 'var(--L)'], ['R', 'TF', 'var(--R)'], ['L', 'NF', 'var(--LN)'], ['R', 'NF', 'var(--RN)']];
@@ -495,7 +578,8 @@ async function openFile(file) {
     let buf = await file.arrayBuffer();
     const u = new Uint8Array(buf);
     if (u[0] === 0x50 && u[1] === 0x4b) buf = await unzipFirst(buf);
-    load(parseFit(buf), file.name);
+    const h = new TextDecoder().decode(new Uint8Array(buf, 0, 15));
+    load(h === 'SQLite format 3' ? parseCA600(buf) : parseFit(buf), file.name);
   } catch (e) { $('meta').textContent = '読み込めませんでした：' + e.message; $('meta').className = 'meta err'; }
 }
 $('f').addEventListener('change', e => { if (e.target.files[0]) openFile(e.target.files[0]); e.target.value = ''; });
