@@ -54,7 +54,13 @@ svg text{font:13px "Archivo","Noto Sans JP",sans-serif;fill:var(--mute)}
 .seg{display:inline-flex;border:1.5px solid var(--ink);border-radius:6px;overflow:hidden}
 .seg button{border:0;border-radius:0;min-height:32px;padding:0 10px;font-size:13px;background:var(--bg);color:var(--ink)}
 .seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
-.chips{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
+.tlbar{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;justify-content:space-between;margin-top:12px}
+.chips,.zoom{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.zoom button{min-height:36px;padding:0 12px;font-size:14px}
+.zoom .vr{font-size:13px;color:var(--mute)}
+.ov{position:relative;height:34px;margin-top:4px;touch-action:none;cursor:grab}
+.ov.drag{cursor:grabbing}
+.ov canvas{position:absolute;inset:0;width:100%;height:100%}
 .chip{min-height:36px;padding:0 12px;font-size:14px;border:1.5px solid var(--line);font-weight:400}
 .chip i{display:inline-block;width:14px;height:4px;border-radius:2px;margin-right:2px}
 .chip[aria-pressed=true]{border-color:var(--ink);font-weight:600}
@@ -116,14 +122,23 @@ body.drag .drop{border-color:var(--pos);color:var(--pos)}
     <button id="pin" class="pri">基準に固定</button>
     <button id="unpin" disabled>基準を解除</button>
   </div>
+  <div class="tlbar">
   <div class="chips" id="chips">
     <button class="chip" data-s="pw" aria-pressed="true"><i style="background:var(--ink)"></i>パワー</button>
     <button class="chip" data-s="cad" aria-pressed="true"><i style="background:var(--mute)"></i>ケイデンス</button>
     <button class="chip" data-s="effL" aria-pressed="false"><i style="background:var(--L)"></i>効率 左</button>
     <button class="chip" data-s="effR" aria-pressed="false"><i style="background:var(--R)"></i>効率 右</button>
   </div>
+  <div class="zoom">
+    <span class="vr num" id="vr"></span>
+    <button id="zsel" title="選んだ区間の前後だけを表示">選択を拡大</button>
+    <button id="zout" title="表示幅を2倍に">縮小</button>
+    <button id="zfit" title="走行全体を表示（選択はそのまま）">全体表示</button>
+  </div>
+  </div>
   <div class="tlfig" id="tl"><canvas id="tlc"></canvas><div class="vl" id="vl"></div></div>
-  <p class="note">グラフ上をドラッグして区間を選択。カーソルを乗せると、その1秒のベクトルが上の図に出ます。パワーと効率は5秒平均。左の目盛りはパワー［W］、右の目盛りは効率［%］とケイデンス［rpm］。</p>
+  <div class="ov" id="ov" hidden><canvas id="ovc"></canvas></div>
+  <p class="note">グラフ上をドラッグして区間を選択。カーソルを乗せると、その1秒のベクトルが上の図に出ます。「選択を拡大」で選んだ区間の前後だけを広げて表示し、その中でさらに細かく選び直せます。拡大中は下の帯に走行全体が出るので、枠をドラッグして表示位置を動かせます。Ctrl＋ホイール（トラックパッドはピンチ）でカーソル位置を中心に拡大・縮小、Shift＋ホイール（横スワイプ）で左右に移動。パワーと効率は5秒平均。左の目盛りはパワー［W］、右の目盛りは効率［%］とケイデンス［rpm］。</p>
 </section>
 
 <section class="band tl lower">
@@ -379,7 +394,7 @@ function load(fit, name) {
   st.fit = fit; st.name = name; st.single = !!fit.single;
   if (fit.crank) $('crank').value = fit.crank;
   st.rows = buildSeries(fit, +$('crank').value || 167.5);
-  st.a = 0; st.b = st.rows[st.rows.length - 1].t; st.ref = null;
+  st.a = 0; st.b = st.rows[st.rows.length - 1].t; st.ref = null; st.v0 = 0; st.v1 = st.b;
   const hasPed = st.rows.some(r => r.L || r.R);
   const d0 = new Date((st.rows[0].ts + FIT_EPOCH) * 1000);
   $('meta').textContent = `${name} ・ ${d0.toLocaleString('ja-JP', { dateStyle: 'medium', timeStyle: 'short' })} ・ ${fmt(st.b)}` + (hasPed ? (st.single ? ' ・ 左のみの計測' : '') : ' ・ ペダリングデータなし');
@@ -489,27 +504,65 @@ function timeline() {
   cv.width = W * dpr; cv.height = H * dpr;
   const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
   const rows = st.rows; if (!rows.length) return;
-  const T = rows[rows.length - 1].t || 1, ml = TL.l, mb = 20, pw = W - ml - TL.r, ph = H - mb - 6;
-  const X = t => ml + pw * t / T, sh = st.show;
-  const smooth = f => rows.map((r, i) => { let s = 0, n = 0; for (let j = Math.max(0, i - 4); j <= i; j++) { const v = f(rows[j]); if (v != null) { s += v; n++; } } return n ? s / n : null; });
+  const ml = TL.l, mb = 20, pw = W - ml - TL.r, ph = H - mb - 6, v0 = st.v0, span = (st.v1 - st.v0) || 1;
+  const X = t => ml + pw * (t - v0) / span, sh = st.show;
+  /* only the rows inside the view (plus one on each side so lines reach the edges) */
+  let i0 = 0, i1 = rows.length - 1;
+  while (i0 < i1 && rows[i0 + 1].t < st.v0) i0++;
+  while (i1 > i0 && rows[i1 - 1].t > st.v1) i1--;
+  const smooth = f => rows.map((r, i) => { if (i < i0 || i > i1) return null; let s = 0, n = 0; for (let j = Math.max(0, i - 4); j <= i; j++) { const v = f(rows[j]); if (v != null) { s += v; n++; } } return n ? s / n : null; });
   const eff = s => r => r[s] && r[s].eff != null && r[s].eff <= 100 && r.cad ? r[s].eff : null;
   const pwS = smooth(r => r.pw);
-  let pmax = 100; for (const v of pwS) if (v != null) pmax = Math.max(pmax, v); pmax = Math.ceil(pmax / 100) * 100;
+  let pmax = 100; for (let i = i0; i <= i1; i++) if (pwS[i] != null) pmax = Math.max(pmax, pwS[i]); pmax = Math.ceil(pmax / 100) * 100;
   const ink = col('--ink'), mute = col('--mute'), line = col('--line');
   g.font = '12px Archivo, sans-serif'; g.fillStyle = mute; g.strokeStyle = line; g.lineWidth = 1;
   const Yr = v => 6 + ph * (1 - Math.min(1, Math.max(0, v / 150)));
   if (sh.pw) for (let v = 0; v <= pmax; v += 100) { const y = 6 + ph * (1 - v / pmax); g.beginPath(); g.moveTo(ml, y); g.lineTo(W - TL.r, y); g.stroke(); if (v % 200 === 0 || pmax <= 300) g.fillText(v, 2, y + 4); }
   if (sh.cad || sh.effL || sh.effR) { g.textAlign = 'right'; for (let v = 0; v <= 150; v += 50) { const y = Yr(v); if (!sh.pw) { g.beginPath(); g.moveTo(ml, y); g.lineTo(W - TL.r, y); g.stroke(); } g.fillText(v, W - 2, y + 4); } g.textAlign = 'left'; }
-  const stepT = T > 7200 ? 1800 : T > 3600 ? 900 : 600;
-  g.textAlign = 'center'; for (let t = 0; t <= T; t += stepT) { if (W < 520 && (t / stepT) % 2) continue; g.fillText(fmt(t), X(t), H - 4); } g.textAlign = 'left';
+  const want = W < 520 ? 4 : 8, stepT = [5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200].find(s => span / s <= want) || 7200;
+  g.textAlign = 'center'; for (let t = Math.ceil(v0 / stepT) * stepT; t <= st.v1; t += stepT) g.fillText(fmt(t), Math.min(W - TL.r - 14, Math.max(ml + 14, X(t))), H - 4); g.textAlign = 'left';
+  g.save(); g.beginPath(); g.rect(ml, 0, pw, H - mb); g.clip();
   g.fillStyle = col('--sel'); g.fillRect(X(st.a), 0, Math.max(2, X(st.b) - X(st.a)), H - mb);
   if (st.ref) { g.fillStyle = mute; g.fillRect(X(st.ref.a), H - mb - 3, Math.max(2, X(st.ref.b) - X(st.ref.a)), 3); }
-  const plot = (vals, y, c, w) => { g.strokeStyle = c; g.lineWidth = w; g.beginPath(); let on = false; vals.forEach((v, i) => { if (v == null) { on = false; return; } const yy = y(v), xx = X(rows[i].t); on ? g.lineTo(xx, yy) : g.moveTo(xx, yy); on = true; }); g.stroke(); };
+  const plot = (vals, y, c, w) => { g.strokeStyle = c; g.lineWidth = w; g.beginPath(); let on = false; for (let i = i0; i <= i1; i++) { const v = vals[i]; if (v == null) { on = false; continue; } const yy = y(v), xx = X(rows[i].t); on ? g.lineTo(xx, yy) : g.moveTo(xx, yy); on = true; } g.stroke(); };
   if (sh.cad) plot(rows.map(r => r.cad), Yr, mute, 1);
   if (sh.effL) plot(smooth(eff('L')), Yr, col('--L'), 1.3);
   if (sh.effR) plot(smooth(eff('R')), Yr, col('--R'), 1.3);
   if (sh.pw) plot(pwS, v => 6 + ph * (1 - v / pmax), ink, 1.5);
   for (const t of [st.a, st.b]) { g.fillStyle = ink; g.fillRect(X(t) - 1, 0, 2, H - mb); }
+  g.restore();
+  overview(); zoomUI();
+}
+/* view window (zoom) */
+const TT = () => st.rows.length ? st.rows[st.rows.length - 1].t || 1 : 1;
+const isFull = () => st.v0 <= 0 && st.v1 >= TT();
+function setView(a, b) {
+  const T = TT(), w = Math.min(T, Math.max(30, b - a)), c = Math.max(0, Math.min(T - w, a + (b - a - w) / 2));
+  st.v0 = c; st.v1 = c + w; timeline();
+}
+function zoomUI() {
+  const none = !st.rows.length, full = isFull();
+  $('zsel').disabled = none; $('zout').disabled = $('zfit').disabled = none || full;
+  $('vr').textContent = none || full ? '' : `表示 ${fmt(st.v0)}〜${fmt(st.v1)}`;
+}
+let ovPw = null;
+function overview() {
+  const box = $('ov'), rows = st.rows;
+  box.hidden = !rows.length || isFull(); if (box.hidden) return;
+  const cv = $('ovc'), W = cv.clientWidth, H = cv.clientHeight, dpr = devicePixelRatio || 1, T = TT();
+  cv.width = W * dpr; cv.height = H * dpr;
+  const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
+  const pw = W - TL.l - TL.r, X = t => TL.l + pw * t / T;
+  if (!ovPw || ovPw.rows !== rows) {
+    const v = rows.map((r, i) => { let s = 0, n = 0; for (let j = Math.max(0, i - 29); j <= i; j++) if (rows[j].pw != null) { s += rows[j].pw; n++; } return n ? s / n : null; });
+    ovPw = { rows, v, max: Math.max(100, ...v.filter(x => x != null)) };
+  }
+  g.fillStyle = col('--panel'); g.fillRect(TL.l, 0, pw, H);
+  g.fillStyle = col('--sel'); g.fillRect(X(st.a), 0, Math.max(2, X(st.b) - X(st.a)), H);
+  g.strokeStyle = col('--mute'); g.lineWidth = 1; g.beginPath(); let on = false;
+  ovPw.v.forEach((v, i) => { if (v == null) { on = false; return; } const x = X(rows[i].t), y = H - 3 - (H - 6) * v / ovPw.max; on ? g.lineTo(x, y) : g.moveTo(x, y); on = true; }); g.stroke();
+  g.fillStyle = 'rgba(12,21,29,.6)'; g.fillRect(TL.l, 0, X(st.v0) - TL.l, H); g.fillRect(X(st.v1), 0, W - TL.r - X(st.v1), H);
+  g.strokeStyle = col('--ink'); g.lineWidth = 1.5; g.strokeRect(X(st.v0), 0.75, Math.max(3, X(st.v1) - X(st.v0)), H - 1.5);
 }
 function drawAll() {
   if (!st.cur) return;
@@ -544,10 +597,10 @@ $('cv').addEventListener('pointermove', e => { const g = e.target.closest && e.t
 $('cv').addEventListener('pointerleave', () => { setHi(null); hideTip(); });
 function tlHover(e) {
   const rows = st.rows; if (!rows.length) return;
-  const t = Math.round(tAt(e)), b = tl.getBoundingClientRect(), T = rows[rows.length - 1].t;
+  const t = Math.round(tAt(e)), b = tl.getBoundingClientRect();
   let i = Math.min(rows.length - 1, Math.max(0, rows.findIndex(r => r.t >= t))); const r = rows[i];
   let s5 = 0, n5 = 0; for (let j = Math.max(0, i - 4); j <= i; j++) if (rows[j].pw != null) { s5 += rows[j].pw; n5++; }
-  const vl = $('vl'); vl.style.display = 'block'; vl.style.left = (TL.l + (b.width - TL.l - TL.r) * r.t / T) + 'px';
+  const vl = $('vl'); vl.style.display = 'block'; vl.style.left = (TL.l + (b.width - TL.l - TL.r) * (r.t - st.v0) / ((st.v1 - st.v0) || 1)) + 'px';
   const lg = x => x ? `${x.tq != null ? x.tq.toFixed(1) : '–'} N·m ・ 効率 ${x.eff != null && x.eff <= 100 ? x.eff : '–'}%` : '–';
   const bal = r.L && r.R && r.L.tq + r.R.tq > 0 ? `${Math.round(r.L.tq / (r.L.tq + r.R.tq) * 100)}:${Math.round(r.R.tq / (r.L.tq + r.R.tq) * 100)}` : '–';
   if (st.hov !== r.t) { st.hov = r.t; st.hovS = rangeStats(rows, r.t, r.t); hovDraw(); }
@@ -559,13 +612,46 @@ const tlOut = () => { hideTip(); $('vl').style.display = 'none'; if (st.hov != n
 
 /* timeline drag */
 const tl = $('tl'); let drag = null;
-const tAt = e => { const b = tl.getBoundingClientRect(), T = st.rows.length ? st.rows[st.rows.length - 1].t : 0; return Math.max(0, Math.min(T, (e.clientX - b.left - TL.l) / (b.width - TL.l - TL.r) * T)); };
+const tAt = e => { const b = tl.getBoundingClientRect(); return Math.max(st.v0, Math.min(st.v1, st.v0 + (e.clientX - b.left - TL.l) / (b.width - TL.l - TL.r) * (st.v1 - st.v0))); };
 tl.addEventListener('pointerdown', e => { if (!st.rows.length) return; st.hov = null; st.hovS = null; hideTip(); tl.setPointerCapture(e.pointerId); drag = tAt(e); st.a = st.b = Math.round(drag); timeline(); });
 tl.addEventListener('pointerleave', tlOut);
 tl.addEventListener('pointermove', e => { if (e.pointerType === 'mouse' && drag == null) tlHover(e); if (drag == null) return; const t = tAt(e); st.a = Math.round(Math.min(drag, t)); st.b = Math.round(Math.max(drag, t)); $('a').value = fmt(st.a); $('b').value = fmt(st.b); timeline(); });
 tl.addEventListener('pointerup', () => { if (drag == null) return; drag = null; if (st.b - st.a < 5) { st.b = Math.min(st.rows[st.rows.length - 1].t, st.a + 30); } update(); });
-for (const id of ['a', 'b']) $(id).addEventListener('change', () => { const a = parseT($('a').value), b = parseT($('b').value); if (a != null && b != null && b > a) { st.a = a; st.b = b; } update(); });
-$('all').addEventListener('click', () => { if (!st.rows.length) return; st.a = 0; st.b = st.rows[st.rows.length - 1].t; update(); });
+for (const id of ['a', 'b']) $(id).addEventListener('change', () => {
+  const a = parseT($('a').value), b = parseT($('b').value);
+  if (a != null && b != null && b > a) { st.a = Math.max(0, a); st.b = Math.min(TT(), b); if (st.a < st.v0 || st.b > st.v1) { st.v0 = Math.min(st.v0, st.a); st.v1 = Math.max(st.v1, st.b); } }
+  update();
+});
+$('all').addEventListener('click', () => { if (!st.rows.length) return; st.a = 0; st.b = TT(); st.v0 = 0; st.v1 = TT(); update(); });
+/* zoom: buttons, ctrl+wheel / pinch, shift+wheel / horizontal swipe, overview strip */
+$('zsel').addEventListener('click', () => { const pad = Math.max(5, (st.b - st.a) * 0.1); setView(st.a - pad, st.b + pad); });
+$('zout').addEventListener('click', () => { const c = (st.v0 + st.v1) / 2, w = (st.v1 - st.v0) * 2; setView(c - w / 2, c + w / 2); });
+$('zfit').addEventListener('click', () => setView(0, TT()));
+tl.addEventListener('wheel', e => {
+  if (!st.rows.length || drag != null) return;
+  const w = st.v1 - st.v0, px = tl.clientWidth - TL.l - TL.r;
+  if (e.ctrlKey || e.metaKey) {
+    e.preventDefault();
+    const t = tAt(e), f = Math.min(4, Math.max(0.25, Math.exp(e.deltaY * 0.003)));
+    const nw = Math.min(TT(), Math.max(30, w * f)), a = t - (t - st.v0) * nw / w;
+    setView(a, a + nw);
+  } else if (e.shiftKey || Math.abs(e.deltaX) > Math.abs(e.deltaY)) {
+    if (isFull()) return;
+    e.preventDefault();
+    const d = (e.shiftKey && !e.deltaX ? e.deltaY : e.deltaX) * w / px;
+    setView(st.v0 + d, st.v1 + d);
+  }
+}, { passive: false });
+const ov = $('ov'); let ovDrag = null;
+const ovT = e => { const b = ov.getBoundingClientRect(); return (e.clientX - b.left - TL.l) / (b.width - TL.l - TL.r) * TT(); };
+ov.addEventListener('pointerdown', e => {
+  if (!st.rows.length) return;
+  const t = ovT(e), w = st.v1 - st.v0;
+  if (t < st.v0 || t > st.v1) setView(t - w / 2, t + w / 2);
+  ovDrag = t - st.v0; ov.setPointerCapture(e.pointerId); ov.classList.add('drag');
+});
+ov.addEventListener('pointermove', e => { if (ovDrag == null) return; const w = st.v1 - st.v0, a = ovT(e) - ovDrag; setView(a, a + w); });
+for (const ev of ['pointerup', 'pointercancel']) ov.addEventListener(ev, () => { ovDrag = null; ov.classList.remove('drag'); });
 $('pin').addEventListener('click', () => { if (!st.cur) return; st.ref = Object.assign(rangeStats(st.rows, st.a, st.b), { a: st.a, b: st.b }); update(); });
 $('unpin').addEventListener('click', () => { st.ref = null; update(); });
 $('crank').addEventListener('change', rebuild);
